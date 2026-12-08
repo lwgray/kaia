@@ -321,16 +321,28 @@ class VectorStore:
         -------
         int
             Number of chunks deleted
+
+        Notes
+        -----
+        Works in pages. One unpaged ``get``/``delete`` binds every matching id as
+        a SQLite variable, and SQLite refuses more than 32,766 ("too many SQL
+        variables"), which a full Marcus index (~89,000 chunks) exceeds.
         """
-        existing = self.collection.get(where={"repository": repository})
-        ids = existing.get("ids", [])
-        if not ids:
-            return 0
-        self.collection.delete(where={"repository": repository})
-        # Force BM25 reload on next query
-        self.bm25.clear()
-        self._bm25_loaded = False
-        return len(ids)
+        page = min(5_000, self.client.get_max_batch_size())
+        deleted = 0
+        while True:
+            ids = self.collection.get(
+                where={"repository": repository}, limit=page, include=[]
+            ).get("ids", [])
+            if not ids:
+                break
+            self.collection.delete(ids=ids)
+            deleted += len(ids)
+        if deleted:
+            # Force BM25 reload on next query
+            self.bm25.clear()
+            self._bm25_loaded = False
+        return deleted
 
     def count(self) -> int:
         """
