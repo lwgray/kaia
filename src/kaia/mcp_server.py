@@ -5,19 +5,35 @@ Provides tools for semantic search over indexed codebases (marcus, cato,
 marcus-mini, posidonius) and research papers, enabling Dr. Kaia Chen to
 quickly look up implementation details, architectural patterns, and prior
 art across all repositories.
+
+It serves in one of two ways:
+
+- over stdio (the default), one server per client, as an MCP client that
+  launches ``python -m kaia.mcp_server`` expects;
+- over HTTP (``--http``), one long-running server shared by every client, so
+  the index and the embedding model are held in memory once rather than once
+  per client session.
 """
 
+import argparse
 import asyncio
+import contextlib
 import os
+import sys
+import threading
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.types import TextContent, Tool
+from starlette.applications import Starlette
+from starlette.routing import Mount
+from starlette.types import Receive, Scope, Send
 
 from kaia.vector_store import VectorStore
-
 
 # Tool name aliases — old marcus-only names kept for back-compat.
 TOOL_ALIASES = {
@@ -38,17 +54,25 @@ class KaiaMCPServer:
     "posidonius", "papers").
     """
 
-    def __init__(self, repo_roots: list[Path] | None = None):
+    def __init__(
+        self, repo_roots: list[Path] | None = None, vector_store: Any | None = None
+    ):
         """
         Parameters
         ----------
         repo_roots : list[Path] | None
             Configured repository roots — used only for display/logging.
             Actual indexed data lives in the vector store.
+        vector_store : Any | None
+            The store to search; a :class:`VectorStore` on the configured index
+            when not given (tests pass a stand-in).
         """
         self.repo_roots = repo_roots or []
-        self.vector_store = VectorStore()
-        self.server = Server("kaia")
+        self.vector_store = vector_store if vector_store is not None else VectorStore()
+        # One search reaches the store at a time; searches run on a worker
+        # thread so a shared server keeps answering other clients meanwhile.
+        self._query_lock = threading.Lock()
+        self.server: Server[Any] = Server("kaia")
         self._register_tools()
 
     @property
@@ -57,7 +81,8 @@ class KaiaMCPServer:
         return [p.name for p in self.repo_roots]
 
     def _register_tools(self) -> None:
-        @self.server.list_tools()
+        # The MCP SDK's decorators are untyped.
+        @self.server.list_tools()  # type: ignore[no-untyped-call, untyped-decorator]
         async def list_tools() -> list[Tool]:
             repos_hint = (
                 f" Indexed repos: {', '.join(self.known_repos)}, papers."
@@ -193,10 +218,8 @@ class KaiaMCPServer:
                 ),
             ]
 
-        @self.server.call_tool()
-        async def call_tool(
-            name: str, arguments: dict[str, Any]
-        ) -> list[TextContent]:
+        @self.server.call_tool()  # type: ignore[untyped-decorator]
+        async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
             # Resolve back-compat aliases
             canonical = TOOL_ALIASES.get(name, name)
 
@@ -210,6 +233,25 @@ class KaiaMCPServer:
                 return await self._search_papers(arguments)
             else:
                 raise ValueError(f"Unknown tool: {name}")
+
+    def _locked_query(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        with self._query_lock:
+            result: list[dict[str, Any]] = self.vector_store.query(*args, **kwargs)
+            return result
+
+    async def _query(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        """
+        Search the store on a worker thread, one search at a time.
+
+        The store's search is synchronous (embedding and lookup); running it
+        on the event loop would stall every other client of a shared server.
+
+        Returns
+        -------
+        list[dict[str, Any]]
+            The store's results, unchanged.
+        """
+        return await asyncio.to_thread(self._locked_query, *args, **kwargs)
 
     @staticmethod
     def _build_where(conditions: dict[str, Any]) -> dict[str, Any] | None:
@@ -226,9 +268,7 @@ class KaiaMCPServer:
             return active
         return {"$and": [{k: v} for k, v in active.items()]}
 
-    async def _search_codebase(
-        self, args: dict[str, Any]
-    ) -> list[TextContent]:
+    async def _search_codebase(self, args: dict[str, Any]) -> list[TextContent]:
         query = args["query"]
         top_k = args.get("top_k", 10)
 
@@ -239,7 +279,7 @@ class KaiaMCPServer:
             }
         )
 
-        results = self.vector_store.query(query, n_results=top_k, filters=where)
+        results = await self._query(query, n_results=top_k, filters=where)
         return [
             TextContent(
                 type="text",
@@ -247,9 +287,7 @@ class KaiaMCPServer:
             )
         ]
 
-    async def _query_implementation(
-        self, args: dict[str, Any]
-    ) -> list[TextContent]:
+    async def _query_implementation(self, args: dict[str, Any]) -> list[TextContent]:
         component = args["component"]
         component_type = args.get("component_type")
         repository = args.get("repository")
@@ -263,7 +301,7 @@ class KaiaMCPServer:
             conditions["chunk_type"] = "module"
 
         where = self._build_where(conditions)
-        results = self.vector_store.query(component, n_results=5, filters=where)
+        results = await self._query(component, n_results=5, filters=where)
 
         if not results:
             return [
@@ -289,20 +327,16 @@ class KaiaMCPServer:
         where = self._build_where(
             {"repository": repository, "chunk_type": "test_example"}
         )
-        results = self.vector_store.query(
+        results = await self._query(
             f"{component} test example usage", n_results=5, filters=where
         )
 
         if not results:
             # Fallback: any chunk in test files
             where = self._build_where({"repository": repository})
-            all_results = self.vector_store.query(
-                component, n_results=10, filters=where
-            )
+            all_results = await self._query(component, n_results=10, filters=where)
             results = [
-                r
-                for r in all_results
-                if "test" in r["metadata"].get("file_path", "")
+                r for r in all_results if "test" in r["metadata"].get("file_path", "")
             ][:5]
 
         if not results:
@@ -327,14 +361,12 @@ class KaiaMCPServer:
         top_k = args.get("top_k", 10)
         cluster = args.get("cluster")
 
-        where = self._build_where(
-            {"chunk_type": "pdf_section", "repository": "papers"}
-        )
-        results = self.vector_store.query(query, n_results=top_k, filters=where)
+        where = self._build_where({"chunk_type": "pdf_section", "repository": "papers"})
+        results = await self._query(query, n_results=top_k, filters=where)
 
         # Fall back to chunk_type only if repository tag isn't on older chunks
         if not results:
-            results = self.vector_store.query(
+            results = await self._query(
                 query,
                 n_results=top_k,
                 filters={"chunk_type": "pdf_section"},
@@ -348,10 +380,7 @@ class KaiaMCPServer:
                 for r in results
                 if cluster_under in r["metadata"].get("file_path", "").lower()
                 or cluster_lower
-                in r["metadata"]
-                .get("file_path", "")
-                .lower()
-                .replace("_", " ")
+                in r["metadata"].get("file_path", "").lower().replace("_", " ")
             ]
 
         return [
@@ -384,9 +413,7 @@ class KaiaMCPServer:
 
         return truncated + "\n\n[... truncated]"
 
-    def _format_paper_results(
-        self, results: list[dict[str, Any]], query: str
-    ) -> str:
+    def _format_paper_results(self, results: list[dict[str, Any]], query: str) -> str:
         formatted = f"# Research Paper Search: {query}\n\n"
 
         if not results:
@@ -410,18 +437,14 @@ class KaiaMCPServer:
                 else:
                     formatted += f"**Section**: {hierarchy}\n"
 
-            content = self._truncate_content(
-                result["content"], self.MAX_RESULT_CHARS
-            )
+            content = self._truncate_content(result["content"], self.MAX_RESULT_CHARS)
             formatted += f"\n{content}\n\n"
             formatted += "---\n\n"
 
         return formatted
 
     @staticmethod
-    def _format_results_for_kaia(
-        results: list[dict[str, Any]], query: str
-    ) -> str:
+    def _format_results_for_kaia(results: list[dict[str, Any]], query: str) -> str:
         formatted = f"# Codebase Search: {query}\n\n"
 
         if not results:
@@ -495,26 +518,138 @@ def _parse_repo_roots() -> list[Path]:
     return [Path(marcus_root).expanduser().resolve()]
 
 
-async def main() -> None:
-    repo_roots = _parse_repo_roots()
-    server = KaiaMCPServer(repo_roots=repo_roots)
+DEFAULT_HTTP_PORT = 8766
 
-    existing_count = server.vector_store.count()
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """
+    Read how to serve from the command line.
+
+    Parameters
+    ----------
+    argv : Sequence[str] | None
+        The arguments; ``sys.argv[1:]`` when not given.
+
+    Returns
+    -------
+    argparse.Namespace
+        ``http`` (serve over HTTP instead of stdio), ``host`` and ``port``.
+    """
+    parser = argparse.ArgumentParser(prog="kaia.mcp_server")
+    parser.add_argument(
+        "--http",
+        action="store_true",
+        help="serve one shared server over HTTP instead of one per client over stdio",
+    )
+    parser.add_argument(
+        "--host", default="127.0.0.1", help="HTTP address (default: this machine only)"
+    )
+    parser.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT, help="HTTP port")
+    return parser.parse_args(argv)
+
+
+def announce(store: Any, repo_roots: list[Path]) -> None:
+    """
+    Report the index on stderr before serving.
+
+    stdout is the MCP channel in stdio mode, so nothing else may be written there.
+
+    Parameters
+    ----------
+    store : Any
+        The vector store being served.
+    repo_roots : list[Path]
+        The configured repository roots.
+    """
+    existing_count = store.count()
     if existing_count == 0:
         print(
             "⚠️  Vector store is empty. Run `kaia index -r <repo> [-r <repo>...]` "
             "before serving.",
+            file=sys.stderr,
             flush=True,
         )
     else:
         print(
             f"✓ Using existing index ({existing_count} chunks). "
             f"Configured repos: {[p.name for p in repo_roots]}",
+            file=sys.stderr,
             flush=True,
         )
 
-    print("Starting Kaia MCP server...", flush=True)
-    await server.run()
+
+def warm_up(store: Any) -> None:
+    """
+    Run one search so the index is in memory before the first client asks.
+
+    The first search after a start reads the index from disk, which can take
+    minutes on a busy machine; a shared server pays that once, at start.
+
+    Parameters
+    ----------
+    store : Any
+        The vector store being served.
+    """
+    store.query("warm-up", n_results=1)
+
+
+def build_http_app(server: KaiaMCPServer) -> Starlette:
+    """
+    Wrap a Kaia server as an HTTP app that many MCP clients can share.
+
+    Clients connect to ``/mcp`` with the streamable HTTP transport; each gets
+    its own MCP session, and all of them use the one server and its store.
+
+    Parameters
+    ----------
+    server : KaiaMCPServer
+        The server to share.
+
+    Returns
+    -------
+    Starlette
+        The app, ready for uvicorn.
+    """
+    sessions = StreamableHTTPSessionManager(app=server.server, json_response=False)
+
+    async def handle(scope: Scope, receive: Receive, send: Send) -> None:
+        await sessions.handle_request(scope, receive, send)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: Starlette) -> AsyncIterator[None]:
+        async with sessions.run():
+            yield
+
+    return Starlette(routes=[Mount("/mcp", app=handle)], lifespan=lifespan)
+
+
+async def serve_http(server: KaiaMCPServer, host: str, port: int) -> None:
+    """Serve one shared Kaia over HTTP until stopped."""
+    import uvicorn
+
+    config = uvicorn.Config(
+        build_http_app(server), host=host, port=port, log_level="warning"
+    )
+    await uvicorn.Server(config).serve()
+
+
+async def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_args(argv)
+    repo_roots = _parse_repo_roots()
+    server = KaiaMCPServer(repo_roots=repo_roots)
+    announce(server.vector_store, repo_roots)
+    if args.http:
+        print("Loading the index (one warm-up search)...", file=sys.stderr, flush=True)
+        warm_up(server.vector_store)
+        print(
+            f"Starting shared Kaia MCP server on http://{args.host}:{args.port}/mcp",
+            file=sys.stderr,
+            flush=True,
+        )
+        await serve_http(server, args.host, args.port)
+    else:
+        print("Starting Kaia MCP server...", file=sys.stderr, flush=True)
+        await server.run()
 
 
 if __name__ == "__main__":
