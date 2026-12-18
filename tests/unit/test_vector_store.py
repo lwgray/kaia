@@ -152,3 +152,49 @@ class TestVectorStore:
         assert result_metadata["class_name"] == "TaskCoordinator"
         assert result_metadata["function_name"] == "request_next_task"
         assert result_metadata["importance"] == 0.8
+
+
+class TestDeleteByRepositoryAtScale:
+    """delete_by_repository must work past SQLite's bound-variable limit."""
+
+    # SQLite's default SQLITE_MAX_VARIABLE_NUMBER is 32766; one chunk past it is
+    # enough to make a single unpaged get/delete fail with "too many SQL variables".
+    OVER_SQLITE_LIMIT = 33_000
+
+    @pytest.fixture
+    def large_store(self, tmp_path: Path) -> VectorStore:
+        """A store holding OVER_SQLITE_LIMIT 'big' chunks and 3 'small' chunks.
+
+        Embeddings are supplied directly (2 dimensions) so no model runs.
+        """
+        store = VectorStore(
+            persist_directory=str(tmp_path / "chroma"),
+            collection_name="scale_collection",
+        )
+        batch = store.client.get_max_batch_size()
+        total = self.OVER_SQLITE_LIMIT
+        for start in range(0, total, batch):
+            ids = [f"big-{i}" for i in range(start, min(start + batch, total))]
+            store.collection.add(
+                ids=ids,
+                embeddings=[[0.0, 1.0]] * len(ids),
+                documents=["x"] * len(ids),
+                metadatas=[{"repository": "big"}] * len(ids),
+            )
+        store.collection.add(
+            ids=["small-0", "small-1", "small-2"],
+            embeddings=[[1.0, 0.0]] * 3,
+            documents=["y"] * 3,
+            metadatas=[{"repository": "small"}] * 3,
+        )
+        return store
+
+    @pytest.mark.slow
+    def test_delete_by_repository_when_repo_exceeds_sqlite_limit_deletes_all(
+        self, large_store: VectorStore
+    ) -> None:
+        """Deleting a repository larger than the SQLite limit removes every chunk
+        of that repository, reports the right count, and leaves others alone."""
+        deleted = large_store.delete_by_repository("big")
+
+        assert (deleted, large_store.count()) == (self.OVER_SQLITE_LIMIT, 3)
